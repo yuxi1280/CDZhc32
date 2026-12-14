@@ -51,6 +51,7 @@ static void App_RelaySelfTest(void);
 #endif
 static void App_RelayPinsInitLow(void);
 static void App_BootMarker(void);
+static void App_SwdtFeed(void);
 static void App_Uart1Init(void);
 static void App_Uart1PutChar(uint8_t u8Char);
 static void App_Uart1PutStr(const char *pcStr);
@@ -220,6 +221,18 @@ static void App_BootMarker(void)
     GPIO_ResetPins(GPIO_PORT_A, GPIO_PIN_06); /* PA6 = 0（蜂鸣器关）*/
 }
 
+/**
+ * @brief  喂 SWDT：按手册要求先写 0x0123 再写 0x3210
+ *         （直接写寄存器，不依赖 hc32_ll_swdt 驱动文件）。
+ * @param  无
+ * @retval 无
+ */
+static void App_SwdtFeed(void)
+{
+    CM_SWDT->RR = 0x0123UL;
+    CM_SWDT->RR = 0x3210UL;
+}
+
 
 #if (RELAY_SELFTEST_ON_BOOT == 1U)
 /**
@@ -341,6 +354,9 @@ int main(void)
     /* 对部分所需外设解除寄存器写保护。*/
     LL_PERIPH_WE(LL_PERIPH_ALL);
 
+    /* 调试器停住内核时暂停 SWDT 计数，避免下载/调试期间被看门狗复位 */
+    SET_REG32_BIT(CM_DBGC->MCUSTPCTL, DBGC_MCUSTPCTL_SWDTSTP);
+
     /* 在任何其它操作之前强制继电器驱动引脚拉低，这样即使后续某步
      * （如时钟配置）挂死，PA3 也不会在上电时卡在高电平。*/
     App_RelayPinsInitLow();
@@ -397,6 +413,9 @@ int main(void)
     for (;;) {
         uint16_t u16Addr = 0U;
         uint16_t u16Cmd  = 0U;
+
+        /* 喂狗：主循环持续刷新 SWDT（超时约 2~6.5s 触发复位） */
+        App_SwdtFeed();
 
         /* 把红外命令派发给继电器 */
         if (IR_GetFrame(&u16Addr, &u16Cmd)) {
