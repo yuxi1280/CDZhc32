@@ -168,13 +168,15 @@ static void App_PortCfg(void)
 
     GPIO_SetFunc(GPIO_PORT_A,GPIO_PIN_12,GPIO_FUNC_32);//USART1-TX
 
-    /* PB9 设为 GPIO 输出（IR_OUT，回复帧用）：38kHz 载波由 bsp_ir.c
-     * 软件翻转 GPIO 产生，与 app/JQR_UART 发射端一致；默认拉低。*/
+    /* PB9 复用为 TIMA_4_PWM4（IR_OUT，回复帧用）：38kHz 载波由 TMRA_4
+     * 硬件 PWM 产生（见 bsp_ir.c IR_TxInit，方案参考 app/654 的 lr.c）。
+     * 先把引脚初始化为输出低，再切换到 PWM4 功能，避免切换瞬间出现高电平。*/
     (void)GPIO_StructInit(&stcGpioInit);
     stcGpioInit.u16PinDir = PIN_DIR_OUT;
     stcGpioInit.u16PinAttr = PIN_ATTR_DIGITAL;
     (void)GPIO_Init(GPIO_PORT_B, GPIO_PIN_09, &stcGpioInit);
     GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_09);
+    GPIO_SetFunc(IR_TX_PORT, IR_TX_PIN, IR_TX_FUNC);   /* TIMA_4_PWM4 */
 
 }
 
@@ -354,6 +356,9 @@ int main(void)
      * 之前（FCG1 时钟门控写受写保护），且在 App_PortCfg 之后（PA11/PA12
      * 引脚复用必须已完成）。*/
     App_Uart1Init();
+    /* 初始化红外发射（TMRA_4 通道 4 硬件 PWM -> PB9 38kHz 载波）。
+     * 必须在 LL_PERIPH_WP 之前：FCG2 时钟门控寄存器写受写保护。*/
+    IR_TxInit();
     /* 对部分所需外设加寄存器写保护。*/
     LL_PERIPH_WP(LL_PERIPH_ALL);
 
@@ -412,18 +417,25 @@ int main(void)
                     Relay_Close();     /* 按键2：+close */
                 }
 
-                /* ② 把刚收到的 addr/cmd 原样回发，末尾追加 0xFF
-                 *    （NEC，38kHz，PB9）。发射约 87ms，期间中断被屏蔽，
-                 *    Relay_Tick 也无法运行，故线圈脉冲会顺延。*/
+                /* ② 先等 100ms 再回发：主机刚发完约 68ms 的载波，主机侧的
+                 *    接收头 AGC 仍处于恢复期，紧贴回发会让主机解不出回帧的
+                 *    leader（主机表现为 1s 超时回 FF）。等待期间继电器脉宽
+                 *    已到 RELAY_PULSE_MS，先跑一次 Relay_Tick 给线圈断电。*/
+                DDL_DelayMS(100U);
+                Relay_Tick();
+
+                /* ③ 把刚收到的 addr/cmd 原样回发，末尾追加 0xFF
+                 *    （NEC，38kHz 硬件载波，PB9）。发射约 86ms，期间中断
+                 *    被屏蔽，Relay_Tick 也无法运行，故线圈脉冲会顺延。*/
                 IR_SendFrame(u16Addr, u16Cmd);
 
-                /* ③ 回发结束后补等片刻再跑一次 Relay_Tick，使线圈脉冲
+                /* ④ 回发结束后补等片刻再跑一次 Relay_Tick，使线圈脉冲
                  *    仍接近 RELAY_PULSE_MS，而不是被回发+蜂鸣拉到 300ms。
-                 *    对期望的两个命令，回发时长约 87ms，补等 30ms 已足。*/
+                 *    对期望的两个命令，回发时长约 86ms，补等 30ms 已足。*/
                 DDL_DelayMS(30U);
                 Relay_Tick();
 
-                /* ④ 一声长哔作为完全成功的听觉反馈。*/
+                /* ⑤ 一声长哔作为完全成功的听觉反馈。*/
                 GPIO_SetPins(GPIO_PORT_A, GPIO_PIN_06);
                 DDL_DelayMS(200U);
                 GPIO_ResetPins(GPIO_PORT_A, GPIO_PIN_06);

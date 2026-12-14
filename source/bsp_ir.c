@@ -1,11 +1,15 @@
 /**
  *******************************************************************************
  * @file  bsp_ir.c
- * @brief NEC 红外接收驱动（DYWH-IRM-3638J16，接在 PB8）。
+ * @brief NEC 红外收发驱动（接收头 DYWH-IRM-3638J16 接 PB8，发射 PB9）。
+ *        接收：EXINT08 双沿中断 + Cortex-M4 DWT 周期计数器测脉宽。
+ *        发射：TMRA_4 通道 4 硬件 PWM（PB9 = TIMA_4_PWM4）产生 38kHz 载波，
+ *              方案参考 app/654 项目的 lr.c（lr_init / lr_nec）。
  @verbatim
    Change Logs:
    Date             Author          Notes
    2026-07-31       CDT             First version
+   2026-12-14       CDT             发射改为 TMRA_4 硬件 PWM 载波
  @endverbatim
  *******************************************************************************
  */
@@ -59,9 +63,18 @@ typedef enum {
 #define NEC_TX_BIT_SPACE_0_US         (560U)
 #define NEC_TX_BIT_SPACE_1_US        (1690U)
 #define NEC_TX_STOP_MARK_US           (560U)
-#define NEC_TX_CARRIER_CHUNK_US        (26U)   /* 38.5kHz 一个完整载波周期 */
-#define NEC_TX_CARRIER_HALF_US         (13U)   /* 半个载波周期             */
 #define NEC_TX_REPLY_TAIL_BYTE       (0xFFU)   /* 回复帧末尾追加的字节      */
+
+/* TMRA_4 硬件载波参数（PCLK1 = 100MHz，与 app/654 lr.c 一致）：
+ *   CKDIV = PCLK1/16 -> 6.25MHz；周期 PERAR+1 = 165 -> 37.88kHz（38kHz 载波）
+ *   CMPAR4 = 82      -> 高电平 (164-82+1) 个计数 -> 约 50% 占空比
+ * PCONR4 编码（借自 app/654 的 lr.c / hot.c）：
+ *   0x1043 = OUTEN=1, FORC=1 -> 正常 PWM 输出（载波）
+ *   0x1243 = OUTEN=1, FORC=2 -> 强制输出低（载波关闭，LED 灭）*/
+#define NEC_PWM_CARRIER_ON           (0x1043U)
+#define NEC_PWM_OUT_LOW              (0x1243U)
+#define NEC_PWM_PERIOD                (164U)
+#define NEC_PWM_CMP                    (82U)
 
 /*******************************************************************************
  * 本地变量定义 ('static')
@@ -272,6 +285,28 @@ void IR_Init(void)
 }
 
 /**
+ * @brief  初始化红外发射：TMRA_4 通道 4 硬件 PWM（PB9 = TIMA_4_PWM4），
+ *         输出 38kHz、约 50% 占空比的载波，默认关闭（输出低）。
+ *         配置参数借自 app/654 项目的 lr_init()（同一芯片、同一引脚）。
+ * @note   PB9 的引脚复用（GPIO_FUNC_4）在 App_PortCfg() 中完成。
+ * @note   必须在 LL_PERIPH_WP 之前调用：FCG2 时钟门控寄存器写受保护。
+ * @param  无
+ * @retval 无
+ */
+void IR_TxInit(void)
+{
+    FCG_Fcg2PeriphClockCmd(FCG2_PERIPH_TMRA_4, ENABLE);
+
+    CM_TMRA_4->BCSTRL = 0x42U;          /* 向上计数、锯齿波、PCLK1/16 */
+    CM_TMRA_4->BCSTRH = 0x00U;
+    CM_TMRA_4->CNTER  = 0U;
+    CM_TMRA_4->PERAR  = NEC_PWM_PERIOD;
+    CM_TMRA_4->CMPAR4 = NEC_PWM_CMP;
+    CM_TMRA_4->PCONR4 = NEC_PWM_OUT_LOW; /* 默认关闭载波（LED 灭）     */
+    bCM_TMRA_4->BCSTRL_b.START = 1U;     /* 启动 TMRA_4 计数           */
+}
+
+/**
  * @brief  非阻塞获取新解码的 NEC 帧。
  * @param  [out] u16Addr: 16 位地址字段（addr | ~addr）
  * @param  [out] u16Cmd: 16 位命令字段（cmd | ~cmd）
@@ -335,7 +370,7 @@ uint32_t IR_GetFrameOkCount(void)
 }
 
 /**
- * @brief  DWT 忙等指定微秒数（用于 NEC 的 space 段与载波半周期）。
+ * @brief  DWT 忙等指定微秒数（用于 NEC 的 mark/space 段时长控制）。
  * @param  u32Us: 延时长度（微秒）
  * @retval 无
  */
@@ -351,20 +386,16 @@ static void IR_TxDelayUs(uint32_t u32Us)
 
 /**
  * @brief  在 IR_TX_PIN 上输出一段 38kHz 载波（NEC 的 mark 段）。
- *         每个 26us 周期：高 13us + 低 13us；结束时强制拉低。
+ *         载波由 TMRA_4 通道 4 硬件 PWM 产生（PB9 = TIMA_4_PWM4），
+ *         本函数只负责开启/关闭载波输出，起止时刻由 DWT 计时决定。
  * @param  u32Us: 载波持续时间（微秒）
  * @retval 无
  */
 static void IR_TxCarrier(uint32_t u32Us)
 {
-    while (u32Us >= NEC_TX_CARRIER_CHUNK_US) {
-        GPIO_SetPins(IR_TX_PORT, IR_TX_PIN);
-        IR_TxDelayUs(NEC_TX_CARRIER_HALF_US);
-        GPIO_ResetPins(IR_TX_PORT, IR_TX_PIN);
-        IR_TxDelayUs(NEC_TX_CARRIER_HALF_US);
-        u32Us -= NEC_TX_CARRIER_CHUNK_US;
-    }
-    GPIO_ResetPins(IR_TX_PORT, IR_TX_PIN);
+    CM_TMRA_4->PCONR4 = NEC_PWM_CARRIER_ON;   /* 硬件载波输出 */
+    IR_TxDelayUs(u32Us);
+    CM_TMRA_4->PCONR4 = NEC_PWM_OUT_LOW;      /* 载波关闭，输出低 */
 }
 
 /**
@@ -381,8 +412,10 @@ static void IR_TxBit(uint8_t u8Bit)
 /**
  * @brief  发送一个 NEC 帧（回复用）：9ms mark + 4.5ms space +
  *         addr/~addr/cmd/~cmd 四字节（LSB first）+ 末尾追加 0xFF + 停止位。
- * @param  u16Addr: 地址字段（低字节 = addr，高字节 = ~addr）
- * @param  u16Cmd:  命令字段（低字节 = cmd，高字节 = ~cmd）
+ * @param  u16Addr: 地址字段（高字节 = addr，低字节 = ~addr）
+ * @param  u16Cmd:  命令字段（高字节 = cmd，低字节 = ~cmd）
+ * @note   字节顺序必须与解码器一致：先发 addr，再发 ~addr（以前低字节先发，
+ *         导致回帧变成 ~addr/addr/~cmd/cmd，主机按标准 NEC 解析会对不上）。
  * @retval 无
  */
 void IR_SendFrame(uint16_t u16Addr, uint16_t u16Cmd)
@@ -390,10 +423,10 @@ void IR_SendFrame(uint16_t u16Addr, uint16_t u16Cmd)
     uint8_t  au8Data[5];
     uint32_t primask = __get_PRIMASK();
 
-    au8Data[0] = (uint8_t)(u16Addr & 0xFFU);
-    au8Data[1] = (uint8_t)((u16Addr >> 8U) & 0xFFU);
-    au8Data[2] = (uint8_t)(u16Cmd & 0xFFU);
-    au8Data[3] = (uint8_t)((u16Cmd >> 8U) & 0xFFU);
+    au8Data[0] = (uint8_t)((u16Addr >> 8U) & 0xFFU);    /* addr  */
+    au8Data[1] = (uint8_t)(u16Addr & 0xFFU);            /* ~addr */
+    au8Data[2] = (uint8_t)((u16Cmd >> 8U) & 0xFFU);     /* cmd   */
+    au8Data[3] = (uint8_t)(u16Cmd & 0xFFU);             /* ~cmd  */
     au8Data[4] = NEC_TX_REPLY_TAIL_BYTE;
 
     /* 发射期间屏蔽中断：接收头可能拾取自身发射，若解码会形成

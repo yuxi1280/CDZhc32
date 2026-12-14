@@ -168,7 +168,13 @@ static void App_PortCfg(void)
 
     GPIO_SetFunc(GPIO_PORT_A,GPIO_PIN_12,GPIO_FUNC_32);//USART1-TX
 
-    GPIO_SetFunc(GPIO_PORT_B,GPIO_PIN_09,GPIO_FUNC_4);//TIMA-4-PWM4
+    /* PB9 设为 GPIO 输出（IR_OUT，回复帧用）：38kHz 载波由 bsp_ir.c
+     * 软件翻转 GPIO 产生，与 app/JQR_UART 发射端一致；默认拉低。*/
+    (void)GPIO_StructInit(&stcGpioInit);
+    stcGpioInit.u16PinDir = PIN_DIR_OUT;
+    stcGpioInit.u16PinAttr = PIN_ATTR_DIGITAL;
+    (void)GPIO_Init(GPIO_PORT_B, GPIO_PIN_09, &stcGpioInit);
+    GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_09);
 
 }
 
@@ -216,10 +222,10 @@ static void App_BootMarker(void)
 #if (RELAY_SELFTEST_ON_BOOT == 1U)
 /**
  * @brief  上电继电器自检。
- *         用裸 GPIO + DDL_DelayMS 在两片 CN8023A 驱动器上依次脉冲
- *         OPEN -> CLOSE -> OPEN，不依赖 IR 解码器或 DWT 周期计数器。
- *         自检完继电器保持打开（最后一段是 SET）。
- *         预期：上电时三声咔嗒（开-关-开）。
+ *         用裸 GPIO + DDL_DelayMS 直接给两只继电器的 RESET 线圈通电一次，
+ *         使继电器回到闭合状态；不依赖 IR 解码器或 DWT 周期计数器。
+ *         自检完继电器保持闭合。
+ *         预期：上电时一声咔嗒（闭合）。
  *         - 完全没声 -> 继电器驱动硬件 / 24V 电源 / 接线问题。
  *         - 有咔嗒声 -> 驱动正常；若遥控仍无反应，问题在 IR 解码路径。
  * @param  无
@@ -233,16 +239,6 @@ static void App_RelaySelfTest(void)
     GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_05);   /* PB5 */
     GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_06);   /* PB6 */
 
-    /* OPEN（SET）：U5(PA3/PA4) 和 U6(PB6/PB5) 均 INA=1, INB=0 */
-    GPIO_ResetPins(GPIO_PORT_A, GPIO_PIN_04);   /* PA4 = 0 */
-    GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_05);   /* PB5 = 0 */
-    GPIO_SetPins  (GPIO_PORT_A, GPIO_PIN_03);   /* PA3 = 1 */
-    GPIO_SetPins  (GPIO_PORT_B, GPIO_PIN_06);   /* PB6 = 1 */
-    DDL_DelayMS(200U);
-    GPIO_ResetPins(GPIO_PORT_A, GPIO_PIN_03);   /* 释放 */
-    GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_06);
-    DDL_DelayMS(500U);
-
     /* CLOSE（RESET）：U5(PA3/PA4) 和 U6(PB6/PB5) 均 INA=0, INB=1 */
     GPIO_ResetPins(GPIO_PORT_A, GPIO_PIN_03);   /* PA3 = 0 */
     GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_06);   /* PB6 = 0 */
@@ -251,16 +247,6 @@ static void App_RelaySelfTest(void)
     DDL_DelayMS(200U);
     GPIO_ResetPins(GPIO_PORT_A, GPIO_PIN_04);   /* 释放 */
     GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_05);
-    DDL_DelayMS(500U);
-
-    /* 再次 OPEN（SET）：自检完保持打开 */
-    GPIO_ResetPins(GPIO_PORT_A, GPIO_PIN_04);   /* PA4 = 0 */
-    GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_05);   /* PB5 = 0 */
-    GPIO_SetPins  (GPIO_PORT_A, GPIO_PIN_03);   /* PA3 = 1 */
-    GPIO_SetPins  (GPIO_PORT_B, GPIO_PIN_06);   /* PB6 = 1 */
-    DDL_DelayMS(200U);
-    GPIO_ResetPins(GPIO_PORT_A, GPIO_PIN_03);   /* 释放 */
-    GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_06);
 }
 #endif
 
@@ -409,6 +395,13 @@ int main(void)
 
         /* 把红外命令派发给继电器 */
         if (IR_GetFrame(&u16Addr, &u16Cmd)) {
+            /* 先等 80ms 再回复：主机发射完会立即进入接收状态，若回帧紧贴着
+             * 主机的停止位，主机接收头仍处于自身 68ms 发射后的 AGC 恢复期，
+             * leader 会被削掉导致主机解不出回帧。留出间隔后回帧才稳定。
+             * 回复内容与之前一致：addr/cmd 原样发回，末尾追加 0xFF（PB9）。*/
+            DDL_DelayMS(80U);
+            IR_SendFrame(u16Addr, u16Cmd);
+
             /* 间隔，使结果蜂鸣与 tick 明确分开。*/
             DDL_DelayMS(150U);
 

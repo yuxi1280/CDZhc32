@@ -68,6 +68,7 @@ extern CoreDebug_Type *CoreDebug;
 #define GPIO_PIN_05                 (0x0020U)
 #define GPIO_PIN_06                 (0x0040U)
 #define GPIO_PIN_08                 (0x0100U)
+#define GPIO_PIN_09                 (0x0200U)
 
 #define EXTINT_CH08                 (1UL << 8U)
 #define EXTINT_FILTER_OFF           (0UL)

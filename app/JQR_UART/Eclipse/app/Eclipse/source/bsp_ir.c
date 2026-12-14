@@ -52,6 +52,17 @@ typedef enum {
 
 #define NEC_BIT_NUM                     (32U)
 
+/* NEC 发送时序（微秒），与 app/JQR_UART 发射端 App_IrSendNec 一致 */
+#define NEC_TX_LEADER_MARK_US        (9000U)
+#define NEC_TX_LEADER_SPACE_US       (4500U)
+#define NEC_TX_BIT_MARK_US            (560U)
+#define NEC_TX_BIT_SPACE_0_US         (560U)
+#define NEC_TX_BIT_SPACE_1_US        (1690U)
+#define NEC_TX_STOP_MARK_US           (560U)
+#define NEC_TX_CARRIER_CHUNK_US        (26U)   /* 38.5kHz 一个完整载波周期 */
+#define NEC_TX_CARRIER_HALF_US         (13U)   /* 半个载波周期             */
+#define NEC_TX_REPLY_TAIL_BYTE       (0xFFU)   /* 回复帧末尾追加的字节      */
+
 /*******************************************************************************
  * 本地变量定义 ('static')
  ******************************************************************************/
@@ -81,6 +92,9 @@ static volatile uint32_t   s_u32FrameOk = 0U;
  ******************************************************************************/
 static void IR_DwtInit(void);
 static void IR_Eirq8Callback(void);
+static void IR_TxDelayUs(uint32_t u32Us);
+static void IR_TxCarrier(uint32_t u32Us);
+static void IR_TxBit(uint8_t u8Bit);
 
 /*******************************************************************************
  * 函数实现 - 全局 ('extern') 与本地 ('static')
@@ -318,6 +332,89 @@ uint32_t IR_GetEdgeCount(void)
 uint32_t IR_GetFrameOkCount(void)
 {
     return s_u32FrameOk;
+}
+
+/**
+ * @brief  DWT 忙等指定微秒数（用于 NEC 的 space 段与载波半周期）。
+ * @param  u32Us: 延时长度（微秒）
+ * @retval 无
+ */
+static void IR_TxDelayUs(uint32_t u32Us)
+{
+    uint32_t u32Start  = DWT->CYCCNT;
+    uint32_t u32Cycles = u32Us * s_u32CyclesPerUs;
+
+    while ((DWT->CYCCNT - u32Start) < u32Cycles) {
+        ;
+    }
+}
+
+/**
+ * @brief  在 IR_TX_PIN 上输出一段 38kHz 载波（NEC 的 mark 段）。
+ *         每个 26us 周期：高 13us + 低 13us；结束时强制拉低。
+ * @param  u32Us: 载波持续时间（微秒）
+ * @retval 无
+ */
+static void IR_TxCarrier(uint32_t u32Us)
+{
+    while (u32Us >= NEC_TX_CARRIER_CHUNK_US) {
+        GPIO_SetPins(IR_TX_PORT, IR_TX_PIN);
+        IR_TxDelayUs(NEC_TX_CARRIER_HALF_US);
+        GPIO_ResetPins(IR_TX_PORT, IR_TX_PIN);
+        IR_TxDelayUs(NEC_TX_CARRIER_HALF_US);
+        u32Us -= NEC_TX_CARRIER_CHUNK_US;
+    }
+    GPIO_ResetPins(IR_TX_PORT, IR_TX_PIN);
+}
+
+/**
+ * @brief  发送一个数据位：560us mark + 560/1690us space。
+ * @param  u8Bit: 0 -> 短 space，非 0 -> 长 space
+ * @retval 无
+ */
+static void IR_TxBit(uint8_t u8Bit)
+{
+    IR_TxCarrier(NEC_TX_BIT_MARK_US);
+    IR_TxDelayUs((u8Bit != 0U) ? NEC_TX_BIT_SPACE_1_US : NEC_TX_BIT_SPACE_0_US);
+}
+
+/**
+ * @brief  发送一个 NEC 帧（回复用）：9ms mark + 4.5ms space +
+ *         addr/~addr/cmd/~cmd 四字节（LSB first）+ 末尾追加 0xFF + 停止位。
+ * @param  u16Addr: 地址字段（低字节 = addr，高字节 = ~addr）
+ * @param  u16Cmd:  命令字段（低字节 = cmd，高字节 = ~cmd）
+ * @retval 无
+ */
+void IR_SendFrame(uint16_t u16Addr, uint16_t u16Cmd)
+{
+    uint8_t  au8Data[5];
+    uint32_t primask = __get_PRIMASK();
+
+    au8Data[0] = (uint8_t)(u16Addr & 0xFFU);
+    au8Data[1] = (uint8_t)((u16Addr >> 8U) & 0xFFU);
+    au8Data[2] = (uint8_t)(u16Cmd & 0xFFU);
+    au8Data[3] = (uint8_t)((u16Cmd >> 8U) & 0xFFU);
+    au8Data[4] = NEC_TX_REPLY_TAIL_BYTE;
+
+    /* 发射期间屏蔽中断：接收头可能拾取自身发射，若解码会形成
+     * "收到 -> 回复 -> 再收到"的无限回环。*/
+    __disable_irq();
+
+    IR_TxCarrier(NEC_TX_LEADER_MARK_US);
+    IR_TxDelayUs(NEC_TX_LEADER_SPACE_US);
+    for (uint8_t u8Byte = 0U; u8Byte < (uint8_t)(sizeof(au8Data)); u8Byte++) {
+        for (uint8_t u8Bit = 0U; u8Bit < 8U; u8Bit++) {
+            IR_TxBit((uint8_t)((au8Data[u8Byte] >> u8Bit) & 0x01U));
+        }
+    }
+    IR_TxCarrier(NEC_TX_STOP_MARK_US);
+
+    /* 丢弃发射期间可能残留的半帧状态与边沿 */
+    s_enState = IR_STATE_IDLE;
+    EXTINT_ClearExtIntStatus(IR_EXINT_CH);
+    NVIC_ClearPendingIRQ(INT008_IRQn);
+
+    __set_PRIMASK(primask);
 }
 
 /*******************************************************************************

@@ -1,4 +1,4 @@
-﻿/**
+/**
  *******************************************************************************
  * @file  main.c
  * @brief Main program.
@@ -22,6 +22,8 @@
  * Include files
  ******************************************************************************/
 #include "main.h"
+#include "charge_proto.h"
+#include "ir_nec.h"
 
 /*******************************************************************************
  * Local type definitions ('typedef')
@@ -33,9 +35,9 @@
 #define APP_UART_BAUDRATE           (115200UL)
 #define APP_RX_BUF_SIZE              (64U)
 #define APP_UART_TX_TIMEOUT          (0xFFFFFFFFUL)
-#define APP_RELAY_PULSE_US           (100000UL)
-/* Keep the boot self-test pulse short so a debugger halt cannot hold the coil on for long. */
-#define APP_SELFTEST_PULSE_US        (30000UL)
+/* 充电桩开关后等待从机红外回帧的超时（毫秒） */
+#define APP_IR_ACK_TIMEOUT_MS       (1000UL)
+
 /*******************************************************************************
  * Global variable definitions (declared in header file with 'extern')
  ******************************************************************************/
@@ -48,11 +50,13 @@ static void App_USARTxCfg(void);
 static void App_IrqCfg(void);
 static void App_DwtCfg(void);
 static void App_DelayUs(uint32_t u32Us);
-static void App_RelayPulse(uint16_t u16Pin, uint32_t u32PulseUs);
+static void App_RelayInitClose(void);
+static void App_RelayPulse(uint16_t u16Pin);
 static void App_IrSendNec(uint8_t u8Command, uint8_t u8CommandInverse);
+static void App_RobotChargeSet(uint8_t u8On);
+static uint8_t App_EvseChargeSet(uint8_t u8On);
+static void App_UartTxBuf(const uint8_t *pu8Data, uint16_t u16Len);
 static void App_UartProcess(void);
-static void App_UartWrite(const char *pcText);
-static void App_ExecuteCommand(const char *pcCommand);
 /*******************************************************************************
  * Local variable definitions ('static')
  ******************************************************************************/
@@ -60,6 +64,13 @@ static uint8_t m_au8RxBuf[APP_RX_BUF_SIZE];
 static volatile uint8_t m_u8RxHead;
 static volatile uint8_t m_u8RxTail;
 static uint8_t m_u8DwtAvailable;
+
+/* 充电协议与硬件的绑定：机器人充电走继电器，充电桩充电走红外 */
+static const charge_proto_ops_t m_stcChargeOps = {
+    App_RobotChargeSet,
+    App_EvseChargeSet,
+    App_UartTxBuf,
+};
 
 /*******************************************************************************
  * Function implementation - global ('extern') and local ('static')
@@ -151,9 +162,10 @@ static void App_PortCfg(void)
     (void)GPIO_Init(GPIO_PORT_B, GPIO_PIN_09, &stcGpioInit);
     GPIO_ResetPins(GPIO_PORT_B, GPIO_PIN_09);
 
-    /* USART1: TX = PA9, RX = PA8 (both pins are Func_Grp1). */
-    GPIO_SetFunc(GPIO_PORT_A, GPIO_PIN_09, GPIO_FUNC_32); // USART1-TX
-    GPIO_SetFunc(GPIO_PORT_A, GPIO_PIN_08, GPIO_FUNC_33); // USART1-RX
+    GPIO_SetFunc(GPIO_PORT_A,GPIO_PIN_11,GPIO_FUNC_32);//USART1-TX
+
+    GPIO_SetFunc(GPIO_PORT_A,GPIO_PIN_12,GPIO_FUNC_33);//USART1-RX
+
 }
 
 
@@ -168,21 +180,22 @@ int32_t main(void)
     LL_PERIPH_WE(LL_PERIPH_ALL);
     //Clock Config
     App_ClkCfg();
+    /* 切到 PLL 后刷新 SystemCoreClock，保证 DWT 微秒级 NEC 时序准确。 */
+    SystemCoreClockUpdate();
     //Port Config
     App_PortCfg();
     //USARTx Config
     App_USARTxCfg();
     App_IrqCfg();
     App_DwtCfg();
+    /* PB8 红外接收（TMRA_4 通道 3 捕获，INT084） */
+    IrNec_RxInit();
     /* Register write protected for some required peripherals. */
     LL_PERIPH_WP(LL_PERIPH_ALL);
-    /* Power-on self-test: exercise the +CLOSE and -CLOSE relays once.
-     * The shorter pulse keeps a debugger halt from holding the coil on for long. */
-    App_DelayUs(100000UL);
-    App_RelayPulse(GPIO_PIN_02, APP_SELFTEST_PULSE_US);    /* +CLOSE */
-    App_RelayPulse(GPIO_PIN_04, APP_SELFTEST_PULSE_US);    /* -CLOSE */
-    /* Report readiness only after the self-test pulses have finished. */
-    App_UartWrite("READY\r\n");
+    /* 上电先把磁保继电器全部置为关闭。 */
+    App_RelayInitClose();
+    /* 串口协议：39 93 CMD DATA ~CMD ~DATA（见 charge_proto.h）。 */
+    ChargeProto_Init(&m_stcChargeOps);
     for (;;) {
         App_UartProcess();
     }
@@ -269,11 +282,18 @@ static void App_DelayUs(uint32_t u32Us)
 
 /* The two inputs of each CN8023A drive a latching relay coil.  A short pulse
  * changes its state; leaving an input high would unnecessarily heat the coil. */
-static void App_RelayPulse(uint16_t u16Pin, uint32_t u32PulseUs)
+static void App_RelayPulse(uint16_t u16Pin)
 {
     GPIO_SetPins(GPIO_PORT_A, u16Pin);
-    App_DelayUs(u32PulseUs);
+    App_DelayUs(100000UL);
     GPIO_ResetPins(GPIO_PORT_A, u16Pin);
+}
+
+/* 开机默认状态：两路磁保继电器关闭，即 +CLOSE 脉冲后再给 -CLOSE 脉冲。 */
+static void App_RelayInitClose(void)
+{
+    App_RelayPulse(GPIO_PIN_02);
+    App_RelayPulse(GPIO_PIN_04);
 }
 
 static void App_IrCarrier(uint32_t u32Us)
@@ -312,87 +332,73 @@ static void App_IrSendNec(uint8_t u8Command, uint8_t u8CommandInverse)
     App_IrCarrier(560UL);
 }
 
-static uint8_t App_CommandEquals(const char *pcCommand, const char *pcExpected)
+/* 机器人充电：开 = FRB OP（-OPEN 脉冲后 +OPEN），关 = FRB CLO（+CLOSE 后 -CLOSE）。 */
+static void App_RobotChargeSet(uint8_t u8On)
 {
-    while (*pcExpected != '\0') {
-        if (*pcCommand++ != *pcExpected++) {
-            return 0U;
+    if (u8On != 0U) {
+        App_RelayPulse(GPIO_PIN_03);
+        App_RelayPulse(GPIO_PIN_01);
+    } else {
+        App_RelayPulse(GPIO_PIN_02);
+        App_RelayPulse(GPIO_PIN_04);
+    }
+}
+
+/* 充电桩充电：开 = 红外 00 FF 45 BA（EVSE OP），关 = 红外 00 FF 46 B9（EVSE CLO）。
+ * 发完等从机回帧（1s）：收到返回 1；超时返回 0。 */
+static uint8_t App_EvseChargeSet(uint8_t u8On)
+{
+    ir_nec_frame_t stcFrame;
+    uint8_t u8Command = (u8On != 0U) ? 0x45U : 0x46U;
+    uint8_t u8CommandInv = (u8On != 0U) ? 0xBAU : 0xB9U;
+    uint32_t u32Start;
+    uint32_t u32Limit;
+    uint32_t u32TxEnd;
+
+    if (m_u8DwtAvailable == 0U) {
+        /* 没有 DWT 就无法测时等待回帧，退化为直接发送。 */
+        App_IrSendNec(u8Command, u8CommandInv);
+        return 1U;
+    }
+
+    IrNec_RxFlush();
+    App_IrSendNec(u8Command, u8CommandInv);
+    u32TxEnd = DWT->CYCCNT;
+    u32Start = u32TxEnd;
+    u32Limit = (SystemCoreClock / 1000UL) * APP_IR_ACK_TIMEOUT_MS;
+
+    while ((DWT->CYCCNT - u32Start) < u32Limit) {
+        if (IrNec_GetFrame(&stcFrame) != 0U) {
+            /* 只认发射结束之后才解完的帧：本机发射时接收头可能自拾取，
+             * 那种帧在发射结束前就解完了，不能算从机回帧。 */
+            if ((int32_t)(stcFrame.u32Cycles - u32TxEnd) > 0) {
+                if ((stcFrame.addr == 0x00U) && (stcFrame.cmd == u8Command)) {
+                    return 1U;
+                }
+            }
         }
     }
-    return (*pcCommand == '\0') ? 1U : 0U;
+    return 0U;
 }
 
-static void App_UartWrite(const char *pcText)
+static void App_UartTxBuf(const uint8_t *pu8Data, uint16_t u16Len)
 {
-    uint32_t u32Length = 0UL;
-
-    while (*pcText != '\0') {
-        u32Length++;
-        pcText++;
-    }
-    (void)USART_UART_Trans(CM_USART1, pcText - u32Length, u32Length, APP_UART_TX_TIMEOUT);
+    (void)USART_UART_Trans(CM_USART1, pu8Data, u16Len, APP_UART_TX_TIMEOUT);
 }
 
-static void App_ExecuteCommand(const char *pcCommand)
-{
-    if (App_CommandEquals(pcCommand, "FRB OP") != 0U) {
-        /* -OPEN first, then +OPEN. */
-        App_RelayPulse(GPIO_PIN_03, APP_RELAY_PULSE_US);
-        App_RelayPulse(GPIO_PIN_01, APP_RELAY_PULSE_US);
-        App_UartWrite("OK FRB OP\r\n");
-    } else if (App_CommandEquals(pcCommand, "FRB CLO") != 0U) {
-        /* +CLOSE first, then -CLOSE. */
-        App_RelayPulse(GPIO_PIN_02, APP_RELAY_PULSE_US);
-        App_RelayPulse(GPIO_PIN_04, APP_RELAY_PULSE_US);
-        App_UartWrite("OK FRB CLO\r\n");
-    } else if (App_CommandEquals(pcCommand, "EVSE OP") != 0U) {
-        App_IrSendNec(0x45U, 0xBAU);
-        App_UartWrite("OK EVSE OP\r\n");
-    } else if (App_CommandEquals(pcCommand, "EVSE CLO") != 0U) {
-        App_IrSendNec(0x46U, 0xB9U);
-        App_UartWrite("OK EVSE CLO\r\n");
-    } else {
-        App_UartWrite("ERR: FRB OP,FRB CLO,EVSE OP,EVSE CLO\r\n");
-    }
-}
-
-/* Commands are ASCII and end in CR or LF:
- * FRB OP, FRB CLO, EVSE OP, EVSE CLO.
- * EVSE OP sends 00 FF 45 BA; EVSE CLO sends 00 FF 46 B9. */
+/* 把接收中断缓冲的字节全部喂给协议解析器。
+ * 解析器执行动作时可能阻塞（继电器约 200ms、红外约 68ms），
+ * 期间新到的字节由接收中断继续缓存。 */
 static void App_UartProcess(void)
 {
-    static char acCommand[16];
-    static uint8_t u8Length;
     uint8_t u8Data;
 
-    if (m_u8RxTail == m_u8RxHead) {
-        return;
-    }
-    __disable_irq();
-    u8Data = m_au8RxBuf[m_u8RxTail];
-    m_u8RxTail = (uint8_t)((m_u8RxTail + 1U) % APP_RX_BUF_SIZE);
-    __enable_irq();
-    if ((u8Data == '\r') || (u8Data == '\n')) {
-        if (u8Length == 0U) {
-            return;
-        }
-        acCommand[u8Length] = '\0';
-        u8Length = 0U;
-        App_ExecuteCommand(acCommand);
-    } else if (u8Length < (sizeof(acCommand) - 1U)) {
-        acCommand[u8Length++] = (char)u8Data;
-        acCommand[u8Length] = '\0';
-        /* Also accept commands sent by tools that do not append CR/LF. */
-        if ((App_CommandEquals(acCommand, "FRB OP") != 0U) ||
-            (App_CommandEquals(acCommand, "FRB CLO") != 0U) ||
-            (App_CommandEquals(acCommand, "EVSE OP") != 0U) ||
-            (App_CommandEquals(acCommand, "EVSE CLO") != 0U)) {
-            App_ExecuteCommand(acCommand);
-            u8Length = 0U;
-        }
-    } else {
-        u8Length = 0U;
-        App_UartWrite("ERR: command too long\r\n");
+    while (m_u8RxTail != m_u8RxHead) {
+        __disable_irq();
+        u8Data = m_au8RxBuf[m_u8RxTail];
+        m_u8RxTail = (uint8_t)((m_u8RxTail + 1U) % APP_RX_BUF_SIZE);
+        __enable_irq();
+        ChargeProto_Feed(u8Data);
     }
 }
 
@@ -412,6 +418,46 @@ void USART1_RxError_IrqHandler(void)
 {
     (void)USART_ReadData(CM_USART1);
     USART_ClearStatus(CM_USART1, (USART_FLAG_OVERRUN | USART_FLAG_FRAME_ERR | USART_FLAG_PARITY_ERR));
+}
+
+/* ---- 故障保护 ----
+ * 发生 HardFault 时先把 CFSR/HFSR 打印出来再复位，避免整机静默死机、
+ * 只能断电恢复。CFSR 可以区分总线错误、用法错误（非对齐/除零）和取指错误。 */
+static void App_FaultPutChar(char cChar)
+{
+    while ((CM_USART1->SR & USART_SR_TXE) == 0U) {
+    }
+    CM_USART1->TDR = (uint16_t)(uint8_t)cChar;
+}
+
+static void App_FaultPutStr(const char *pcText)
+{
+    while (*pcText != '\0') {
+        App_FaultPutChar(*pcText);
+        pcText++;
+    }
+}
+
+static void App_FaultPutHex32(uint32_t u32Val)
+{
+    static const char acHex[] = "0123456789ABCDEF";
+    int8_t i8Shift;
+
+    for (i8Shift = 28; i8Shift >= 0; i8Shift -= 4) {
+        App_FaultPutChar(acHex[(u32Val >> (uint32_t)i8Shift) & 0x0FU]);
+    }
+}
+
+void HardFault_Handler(void)
+{
+    App_FaultPutStr("\r\nFAULT CFSR=0x");
+    App_FaultPutHex32(SCB->CFSR);
+    App_FaultPutStr(" HFSR=0x");
+    App_FaultPutHex32(SCB->HFSR);
+    App_FaultPutStr("\r\n");
+    NVIC_SystemReset();
+    for (;;) {
+    }
 }
 
 /**

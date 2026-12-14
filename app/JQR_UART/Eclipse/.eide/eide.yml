@@ -77,6 +77,10 @@ targets:
           ROM: []
         useCustomScatterFile: true
     uploadConfigMap:
+      Custom:
+        bin: ""
+        commandLine: pyocd flash -t hc32f460xe --erase chip "${ExecutableName}.hex"
+        eraseChipCommand: pyocd erase -t hc32f460xe --chip
       JLink:
         baseAddr: ""
         bin: ""
@@ -93,7 +97,7 @@ targets:
         otherCmds: ""
         speed: 4M
         targetName: hc32f460xe
-    uploader: pyOCD
+    uploader: Custom
   Release:
     cppPreprocessAttrs:
       defineList: []

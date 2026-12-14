@@ -1,13 +1,14 @@
 /**
  *******************************************************************************
  * @file  bsp_ir.h
- * @brief NEC 红外接收驱动（DYWH-IRM-3638J16，接在 PB8）。
- *        解码使用 EXINT08 双沿中断加 Cortex-M4 DWT 周期计数器，
- *        实现精确的脉宽测量。
+ * @brief NEC 红外收发驱动（接收头 DYWH-IRM-3638J16 接 PB8，发射 PB9）。
+ *        接收：EXINT08 双沿中断 + Cortex-M4 DWT 周期计数器测脉宽。
+ *        发射：TMRA_4 通道 4 硬件 PWM（PB9 = TIMA_4_PWM4）产生 38kHz 载波。
  @verbatim
    Change Logs:
    Date             Author          Notes
    2026-07-31       CDT             First version
+   2026-12-14       CDT             发射改为 TMRA_4 硬件 PWM 载波
  @endverbatim
  *******************************************************************************
  */
@@ -46,11 +47,12 @@ extern "C"
 #define IR_RX_PIN               (GPIO_PIN_08)
 #define IR_EXINT_CH             (EXTINT_CH08)
 
-/* 红外发射引脚（回复帧）：PB9 = IR_OUT（与 app/JQR_UART 发射端一致）。
- * 该脚原复用为 TIMA-4-PWM4，这里改为普通 GPIO 输出，38kHz 载波由
- * bsp_ir.c 软件翻转产生。*/
+/* 红外发射引脚（回复帧）：PB9 = IR_OUT = TIMA_4_PWM4（功能号 4）。
+ * 38kHz 载波由 TMRA_4 通道 4 硬件 PWM 产生（方案参考 app/654 的 lr.c），
+ * 软件只负责按 NEC 时序开/关载波。*/
 #define IR_TX_PORT              (GPIO_PORT_B)
 #define IR_TX_PIN               (GPIO_PIN_09)
+#define IR_TX_FUNC              (GPIO_FUNC_4)   /* TIMA_4_PWM4 */
 
 /*******************************************************************************
  * 全局函数原型（定义在 C 源文件中）
@@ -100,12 +102,22 @@ uint32_t IR_GetEdgeCount(void);
 uint32_t IR_GetFrameOkCount(void);
 
 /**
- * @brief  在 PB9 上发送一个 NEC 帧（38kHz 软件载波，阻塞约 77ms）。
+ * @brief  初始化红外发射：TMRA_4 通道 4 硬件 PWM（PB9 = TIMA_4_PWM4），
+ *         输出 38kHz、约 50% 占空比的载波，默认关闭（输出低）。
+ * @note   PB9 的引脚复用（GPIO_FUNC_4）在 App_PortCfg() 中完成。
+ * @note   必须在 LL_PERIPH_WP 之前调用：FCG2 时钟门控寄存器写受保护。
+ * @param  无
+ * @retval 无
+ */
+void IR_TxInit(void);
+
+/**
+ * @brief  在 PB9 上发送一个 NEC 帧（TMRA_4 硬件 38kHz 载波，阻塞约 86ms）。
  *         帧内容：addr/~addr/cmd/~cmd 四字节 + 末尾追加 0xFF。
  *         字段按传入值原样发送，调用方无需关心反码。
  * @param  u16Addr: 地址字段（低字节 = addr，高字节 = ~addr）
  * @param  u16Cmd:  命令字段（低字节 = cmd，高字节 = ~cmd）
- * @note   DWT 周期计数器必须已由 IR_Init() 使能。
+ * @note   IR_TxInit() 与 IR_Init()（DWT 时钟基准）必须已调用。
  * @note   发射期间屏蔽中断，避免接收头拾取自身发射后再次解码，
  *         形成"收到 -> 回复 -> 再收到"的死循环。
  */

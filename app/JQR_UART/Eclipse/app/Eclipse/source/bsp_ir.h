@@ -46,6 +46,12 @@ extern "C"
 #define IR_RX_PIN               (GPIO_PIN_08)
 #define IR_EXINT_CH             (EXTINT_CH08)
 
+/* 红外发射引脚（回复帧）：PB9 = IR_OUT（与 app/JQR_UART 发射端一致）。
+ * 该脚原复用为 TIMA-4-PWM4，这里改为普通 GPIO 输出，38kHz 载波由
+ * bsp_ir.c 软件翻转产生。*/
+#define IR_TX_PORT              (GPIO_PORT_B)
+#define IR_TX_PIN               (GPIO_PIN_09)
+
 /*******************************************************************************
  * 全局函数原型（定义在 C 源文件中）
  ******************************************************************************/
@@ -92,6 +98,18 @@ uint32_t IR_GetEdgeCount(void);
  * @retval 帧计数
  */
 uint32_t IR_GetFrameOkCount(void);
+
+/**
+ * @brief  在 PB9 上发送一个 NEC 帧（38kHz 软件载波，阻塞约 77ms）。
+ *         帧内容：addr/~addr/cmd/~cmd 四字节 + 末尾追加 0xFF。
+ *         字段按传入值原样发送，调用方无需关心反码。
+ * @param  u16Addr: 地址字段（低字节 = addr，高字节 = ~addr）
+ * @param  u16Cmd:  命令字段（低字节 = cmd，高字节 = ~cmd）
+ * @note   DWT 周期计数器必须已由 IR_Init() 使能。
+ * @note   发射期间屏蔽中断，避免接收头拾取自身发射后再次解码，
+ *         形成"收到 -> 回复 -> 再收到"的死循环。
+ */
+void IR_SendFrame(uint16_t u16Addr, uint16_t u16Cmd);
 
 #ifdef __cplusplus
 }
